@@ -156,6 +156,8 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
 	render_target = p_config->get_render_target();
+	// Mobile patch: only spatial upscalers write the render target as a storage image (see render_target_get_color_usage_bits()).
+	texture_storage->render_target_set_use_storage(render_target, p_config->get_scaling_3d_mode() == RSE::VIEWPORT_SCALING_3D_MODE_FSR || p_config->get_scaling_3d_mode() == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_SPATIAL);
 	force_hdr = texture_storage->render_target_is_using_hdr(render_target);
 
 	target_size = p_config->get_target_size();

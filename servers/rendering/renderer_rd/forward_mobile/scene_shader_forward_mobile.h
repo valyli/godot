@@ -140,6 +140,10 @@ public:
 				// `2.0` if `true`, `1.0` if `false`.
 				uint32_t luminance_multiplier : 1;
 				uint32_t material_feedback : 1;
+				// Mobile patch: point / spot light shading, see RenderForwardMobile::_render_scene().
+				uint32_t mp_no_positional_shadows : 1;
+				uint32_t mp_light_ubo : 1;
+				uint32_t mp_light_early_out : 1;
 			};
 		};
 	};

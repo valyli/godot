@@ -31,6 +31,7 @@
 #include "render_forward_mobile.h"
 
 #include "core/config/project_settings.h"
+#include "core/templates/hashfuncs.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
@@ -83,6 +84,17 @@ void RenderForwardMobile::ForwardIDStorageMobile::free_forward_id(RendererRD::Fo
 void RenderForwardMobile::ForwardIDStorageMobile::map_forward_id(RendererRD::ForwardIDType p_type, RendererRD::ForwardID p_id, uint32_t p_index, uint64_t p_last_pass) {
 	forward_id_allocators[p_type].map[p_id] = p_index;
 	forward_id_allocators[p_type].last_pass[p_id] = p_last_pass;
+}
+
+void RenderForwardMobile::_mp_ensure_light_ubos() {
+	if (mp_omni_light_ubo.is_null()) {
+		const uint32_t size = (uint32_t)MP_MAX_UBO_LIGHTS * RendererRD::LightStorage::mp_get_light_data_size();
+		mp_omni_light_ubo = RD::get_singleton()->uniform_buffer_create(size);
+		mp_spot_light_ubo = RD::get_singleton()->uniform_buffer_create(size);
+		// Only the first light-count entries are rewritten each frame; keep the rest defined.
+		RD::get_singleton()->buffer_clear(mp_omni_light_ubo, 0, size);
+		RD::get_singleton()->buffer_clear(mp_spot_light_ubo, 0, size);
+	}
 }
 
 void RenderForwardMobile::fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceForwardMobile *p_instance) {
@@ -809,6 +821,12 @@ void RenderForwardMobile::_pre_opaque_render(RenderDataRD *p_render_data) {
 	p_render_data->directional_shadows.clear();
 
 	float lod_distance_multiplier = p_render_data->scene_data->cam_projection.get_lod_multiplier();
+	// Mobile patch: on ARM Mali GPUs, skip the full-atlas clear pass and let each directional split clear its own
+	// region instead of loading it (one atlas write + read less per frame: +2.5~11% fps on Mali-G57 / G68). Adreno got
+	// slower (-9%) the same way, so other vendors keep the original clear. "rendering/mobile_patches/legacy_flags"
+	// bit2 (4) = original clear on every GPU, bit3 (8) = in-place clear on every GPU.
+	const int mp_legacy = GLOBAL_GET_CACHED(int, "rendering/mobile_patches/legacy_flags");
+	bool clear_in_place = (mp_legacy & 8) || (!(mp_legacy & 4) && mp_is_arm);
 	{
 		for (int i = 0; i < p_render_data->render_shadow_count; i++) {
 			RID li = p_render_data->render_shadows[i].light;
@@ -831,8 +849,25 @@ void RenderForwardMobile::_pre_opaque_render(RenderDataRD *p_render_data) {
 		if (p_render_data->directional_shadows.size()) {
 			//open the pass for directional shadows
 			light_storage->update_directional_shadow_atlas();
-			RD::get_singleton()->draw_list_begin(light_storage->direction_shadow_get_fb(), RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f);
-			RD::get_singleton()->draw_list_end();
+			if (clear_in_place) {
+				// Only the rendered splits get cleared in place, so atlas cells no split renders into (e.g. the 4th cell
+				// with 3 lights) keep their old contents. Clear the whole atlas once whenever the layout changes (new atlas,
+				// light count, splits) so filtering across a split edge never reads stale or undefined depth.
+				uint64_t layout = hash_murmur3_one_64(light_storage->direction_shadow_get_fb().get_id());
+				layout = hash_murmur3_one_64(uint64_t(light_storage->mp_directional_shadow_get_light_count()), layout);
+				for (const int &index : p_render_data->directional_shadows) {
+					layout = hash_murmur3_one_64(p_render_data->render_shadows[index].light.get_id(), layout);
+					layout = hash_murmur3_one_64(uint64_t(p_render_data->render_shadows[index].pass), layout);
+				}
+				if (layout != mp_directional_shadow_layout) {
+					mp_directional_shadow_layout = layout;
+					clear_in_place = false;
+				}
+			}
+			if (!clear_in_place) {
+				RD::get_singleton()->draw_list_begin(light_storage->direction_shadow_get_fb(), RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f);
+				RD::get_singleton()->draw_list_end();
+			}
 		}
 	}
 
@@ -846,7 +881,7 @@ void RenderForwardMobile::_pre_opaque_render(RenderDataRD *p_render_data) {
 
 		//render directional shadows
 		for (uint32_t i = 0; i < p_render_data->directional_shadows.size(); i++) {
-			_render_shadow_pass(p_render_data->render_shadows[p_render_data->directional_shadows[i]].light, p_render_data->shadow_atlas, p_render_data->render_shadows[p_render_data->directional_shadows[i]].pass, p_render_data->render_shadows[p_render_data->directional_shadows[i]].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == p_render_data->directional_shadows.size() - 1, false, p_render_data->render_info, p_render_data->scene_data->cam_transform);
+			_render_shadow_pass(p_render_data->render_shadows[p_render_data->directional_shadows[i]].light, p_render_data->shadow_atlas, p_render_data->render_shadows[p_render_data->directional_shadows[i]].pass, p_render_data->render_shadows[p_render_data->directional_shadows[i]].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == p_render_data->directional_shadows.size() - 1, clear_in_place, p_render_data->render_info, p_render_data->scene_data->cam_transform);
 		}
 		//render positional shadows
 		for (uint32_t i = 0; i < p_render_data->shadows.size(); i++) {
@@ -962,6 +997,36 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, directional_light_count, positional_light_count, p_render_data->directional_light_soft_shadows);
 	texture_storage->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
 
+	// Mobile patch: point / spot light shading. "rendering/mobile_patches/legacy_flags" is read every frame, so the
+	// stock paths can be restored at runtime.
+	// - Unless bit5 (32): skip out-of-range omni/spot lights early, and if no omni/spot light has cast shadows yet,
+	//   compile their shadow code out (fewer registers; -2.8 ms for 6 lights on Adreno 710, -0.5~1.2 ms on Mali).
+	// - Unless bit6 (64), on Qualcomm Adreno only: shade omni/spot lights from UBO copies of the light arrays instead of
+	//   the SSBOs (-1.6 ms on Adreno 710, slightly slower on Mali). bit7 (128) = UBO path on every GPU. Falls back to the
+	//   SSBOs above MP_MAX_UBO_LIGHTS lights.
+	const int mp_legacy = GLOBAL_GET_CACHED(int, "rendering/mobile_patches/legacy_flags");
+	const bool mp_light_early_out = !(mp_legacy & 32);
+	// Sticky: once a shadowed omni/spot light has been seen, keep the shadow code compiled in, so lights entering
+	// and leaving the view don't flip the specialization and trigger pipeline compiles (ubershader frames).
+	mp_seen_positional_shadows = mp_light_early_out && (mp_seen_positional_shadows || light_storage->mp_has_positional_shadows());
+	const bool mp_no_positional_shadows = mp_light_early_out && !mp_seen_positional_shadows;
+	bool mp_light_ubo = false;
+	if ((mp_legacy & 128) || (!(mp_legacy & 64) && mp_is_qualcomm)) {
+		const uint32_t mp_omni_count = light_storage->mp_get_omni_light_count();
+		const uint32_t mp_spot_count = light_storage->mp_get_spot_light_count();
+		if (mp_omni_count <= (uint32_t)MP_MAX_UBO_LIGHTS && mp_spot_count <= (uint32_t)MP_MAX_UBO_LIGHTS) {
+			_mp_ensure_light_ubos();
+			const uint32_t light_size = RendererRD::LightStorage::mp_get_light_data_size();
+			if (mp_omni_count > 0) {
+				RD::get_singleton()->buffer_update(mp_omni_light_ubo, 0, mp_omni_count * light_size, light_storage->mp_get_omni_light_data());
+			}
+			if (mp_spot_count > 0) {
+				RD::get_singleton()->buffer_update(mp_spot_light_ubo, 0, mp_spot_count * light_size, light_storage->mp_get_spot_light_data());
+			}
+			mp_light_ubo = true;
+		}
+	}
+
 	p_render_data->directional_light_count = directional_light_count;
 
 	// Lightmaps need to be set up before _fill_render_list as it depends on them.
@@ -1033,6 +1098,16 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 		if (use_msaa && (global_surface_data.depth_texture_used || scene_state.used_depth_texture)) {
 			resolve_depth_buffer = true;
+		}
+
+		// Mobile patch: always render, then tonemap in a separate pass. Merging the tonemap into the opaque pass as a
+		// second subpass made the opaque pass ~2x slower on Mali-G57 (41 ms vs 19 + 3 ms; +38~54% fps with glow off),
+		// helped Adreno 710 by nothing (separate: +6% fps) and only saved ~0.3 ms on Mali-G68.
+		// "rendering/mobile_patches/legacy_flags" bit4 (16) restores the subpass path; read every frame.
+		// Multiview (XR) and VRS / foveation keep the subpass: subsampled render targets need it, and splitting would add a
+		// full-resolution store + load per eye.
+		if (!(mp_legacy & 16) && p_render_data->scene_data->view_count == 1 && !(rb_data.is_valid() && rb_data->get_vrs_texture().is_valid())) {
+			using_subpass_post_process = false;
 		}
 
 		if (using_subpass_post_process) {
@@ -1225,6 +1300,10 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		} else {
 			base_specialization.luminance_multiplier = false;
 		}
+
+		base_specialization.mp_no_positional_shadows = mp_no_positional_shadows;
+		base_specialization.mp_light_ubo = mp_light_ubo;
+		base_specialization.mp_light_early_out = mp_light_early_out;
 	}
 
 	{
@@ -2091,6 +2170,23 @@ void RenderForwardMobile::_update_render_base_uniform_set() {
 			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 			RID decal_atlas = RendererRD::TextureStorage::get_singleton()->area_light_atlas_get_texture();
 			u.append_id(decal_atlas);
+			uniforms.push_back(u);
+		}
+
+		// Mobile patch: UBO copies of the omni/spot light arrays, always bound (the mp_light_ubo specialization decides who reads them).
+		_mp_ensure_light_ubos();
+		{
+			RD::Uniform u;
+			u.binding = 18;
+			u.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
+			u.append_id(mp_omni_light_ubo);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 19;
+			u.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
+			u.append_id(mp_spot_light_ubo);
 			uniforms.push_back(u);
 		}
 
@@ -3619,6 +3715,10 @@ RenderForwardMobile::RenderForwardMobile() {
 
 	sky.set_texture_format(_render_buffers_get_preferred_color_format());
 
+	// Mobile patch: the light UBO path is only a win on Qualcomm Adreno (see _render_scene()).
+	mp_is_qualcomm = RD::get_singleton()->get_device_vendor_name() == "Qualcomm";
+	mp_is_arm = RD::get_singleton()->get_device_vendor_name() == "ARM";
+
 	String defines;
 
 	defines += "\n#define MAX_ROUGHNESS_LOD " + itos(get_roughness_layers() - 1) + ".0\n";
@@ -3698,5 +3798,10 @@ RenderForwardMobile::~RenderForwardMobile() {
 		RD::get_singleton()->free_rid(scene_state.lightmap_buffer);
 		RD::get_singleton()->free_rid(scene_state.lightmap_capture_buffer);
 		memdelete_arr(scene_state.lightmap_captures);
+	}
+
+	if (mp_omni_light_ubo.is_valid()) {
+		RD::get_singleton()->free_rid(mp_omni_light_ubo);
+		RD::get_singleton()->free_rid(mp_spot_light_ubo);
 	}
 }

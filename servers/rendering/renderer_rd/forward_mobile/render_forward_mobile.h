@@ -60,6 +60,7 @@ private:
 	enum {
 		MAX_LIGHTMAPS = 8,
 		MAX_RDL_CULL = 8, // maximum number of reflection probes, decals or lights we can cull per geometry instance
+		MP_MAX_UBO_LIGHTS = 64, // must match MP_MAX_UBO_LIGHTS in scene_forward_mobile_inc.glsl
 		INSTANCE_DATA_BUFFER_MIN_SIZE = 4096
 	};
 
@@ -176,6 +177,14 @@ private:
 
 	uint64_t lightmap_texture_array_version = 0xFFFFFFFF;
 
+	// Mobile patch: point / spot light shading state, see _render_scene().
+	bool mp_is_qualcomm = false;
+	bool mp_is_arm = false;
+	uint64_t mp_directional_shadow_layout = 0; // Last directional shadow atlas layout cleared in full (see _pre_opaque_render()).
+	RID mp_omni_light_ubo;
+	RID mp_spot_light_ubo;
+	void _mp_ensure_light_ubos();
+
 	void _update_render_base_uniform_set();
 
 	void _fill_instance_data(RenderListType p_render_list, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true);
@@ -185,6 +194,8 @@ private:
 	void _setup_lightmaps(const RenderDataRD *p_render_data, const PagedArray<RID> &p_lightmaps, const Transform3D &p_cam_transform);
 
 	RID render_base_uniform_set;
+
+	bool mp_seen_positional_shadows = false;
 
 	/* Light map */
 

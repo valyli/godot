@@ -849,6 +849,27 @@ public:
 
 		return blend_splits;
 	}
+	// Mobile patch: read-only access for the Mobile renderer point / spot light shading.
+	// Valid after update_light_buffers() for the current render pass.
+	uint32_t mp_get_omni_light_count() const { return omni_light_count; }
+	uint32_t mp_get_spot_light_count() const { return spot_light_count; }
+	const void *mp_get_omni_light_data() const { return omni_lights; }
+	const void *mp_get_spot_light_data() const { return spot_lights; }
+	static constexpr uint32_t mp_get_light_data_size() { return sizeof(LightData); }
+	bool mp_has_positional_shadows() const {
+		for (uint32_t i = 0; i < omni_light_count; i++) {
+			if (omni_lights[i].shadow_opacity > 0.001) {
+				return true;
+			}
+		}
+		for (uint32_t i = 0; i < spot_light_count; i++) {
+			if (spot_lights[i].shadow_opacity > 0.001) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	bool has_directional_shadows(const uint32_t p_directional_light_count) {
 		for (uint32_t i = 0; i < p_directional_light_count; i++) {
 			if (directional_lights[i].shadow_opacity > 0.001) {
@@ -1190,6 +1211,10 @@ public:
 
 	_FORCE_INLINE_ RID direction_shadow_get_fb() {
 		return directional_shadow.fb;
+	}
+
+	_FORCE_INLINE_ int mp_directional_shadow_get_light_count() const {
+		return directional_shadow.light_count;
 	}
 
 	_FORCE_INLINE_ void directional_shadow_increase_current_light() {

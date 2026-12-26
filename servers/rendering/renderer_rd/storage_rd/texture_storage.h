@@ -420,6 +420,7 @@ private:
 		bool is_transparent = false;
 		bool use_hdr = false;
 		bool use_debanding = false;
+		bool use_storage = false; // Mobile patch: color needs the storage bit (a spatial upscaler writes it).
 
 		bool sdf_enabled = false;
 
@@ -940,7 +941,8 @@ public:
 	void render_target_set_backbuffer_uniform_set(RID p_render_target, RID p_uniform_set);
 
 	static RD::DataFormat render_target_get_color_format(bool p_use_hdr, bool p_srgb);
-	static uint32_t render_target_get_color_usage_bits(bool p_msaa);
+	static uint32_t render_target_get_color_usage_bits(bool p_msaa, bool p_storage = false);
+	void render_target_set_use_storage(RID p_render_target, bool p_use_storage);
 	static RSE::ViewportMSAA render_target_get_nearest_supported_msaa(RSE::ViewportMSAA p_msaa, bool p_use_hdr);
 
 	virtual void texture_2d_attach_streaming_state(RID p_texture, RID p_streaming_state) override;

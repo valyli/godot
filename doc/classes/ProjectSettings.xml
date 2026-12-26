@@ -3285,6 +3285,10 @@
 			[b]Note:[/b] [member rendering/mesh_lod/lod_change/threshold_pixels] does not affect [GeometryInstance3D] visibility ranges (also known as "manual" LOD or hierarchical LOD).
 			[b]Note:[/b] This property is only read when the project starts. To adjust the automatic LOD threshold at runtime, set [member Viewport.mesh_lod_threshold] on the root [Viewport].
 		</member>
+		<member name="rendering/mobile_patches/legacy_flags" type="int" setter="" getter="" default="0">
+			Mobile renderer patches, all enabled by default. Each bit restores the original behavior: [code]1[/code] render targets always get the storage usage bit (read when a render target is created), [code]2[/code] unused, [code]4[/code] full directional shadow atlas clear on every GPU, [code]8[/code] in-place directional shadow clear on every GPU (by default only on ARM Mali), [code]16[/code] tonemap merged into the opaque pass as a subpass, [code]32[/code] omni/spot light shadow code always compiled and no early-out for out-of-range lights, [code]64[/code] omni/spot lights read from storage buffers on Qualcomm Adreno, [code]128[/code] omni/spot lights read from uniform buffers on every GPU. [code]117[/code] restores all original behavior. All bits except [code]1[/code] take effect on the next frame.
+			[b]Note:[/b] Without bit [code]1[/code], viewport render targets on the Mobile renderer can't be written as storage images (for example from a [CompositorEffect] compute shader) unless FSR 1 or MetalFX spatial upscaling is used.
+		</member>
 		<member name="rendering/occlusion_culling/bvh_build_quality" type="int" setter="" getter="" default="2">
 			The [url=https://en.wikipedia.org/wiki/Bounding_volume_hierarchy]Bounding Volume Hierarchy[/url] quality to use when rendering the occlusion culling buffer. Higher values will result in more accurate occlusion culling, at the cost of higher CPU usage. See also [member rendering/occlusion_culling/occlusion_rays_per_thread].
 			[b]Note:[/b] This property is only read when the project starts. To adjust the BVH build quality at runtime, use [method RenderingServer.viewport_set_occlusion_culling_build_quality].

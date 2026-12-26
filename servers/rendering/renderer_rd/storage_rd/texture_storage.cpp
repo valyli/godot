@@ -31,6 +31,8 @@
 #include "texture_storage.h"
 
 #include "core/config/engine.h"
+#include "core/config/project_settings.h"
+#include "core/os/os.h"
 #include "servers/rendering/renderer_rd/effects/copy_effects.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
@@ -4509,7 +4511,7 @@ void TextureStorage::_update_render_target(RenderTarget *rt) {
 			rd_color_attachment_format.texture_type = RD::TEXTURE_TYPE_2D;
 		}
 		rd_color_attachment_format.samples = RD::TEXTURE_SAMPLES_1;
-		rd_color_attachment_format.usage_bits = render_target_get_color_usage_bits(false);
+		rd_color_attachment_format.usage_bits = render_target_get_color_usage_bits(false, rt->use_storage);
 		rd_color_attachment_format.shareable_formats.push_back(rt->color_format);
 		rd_color_attachment_format.shareable_formats.push_back(rt->color_format_srgb);
 		if (rt->msaa != RSE::VIEWPORT_MSAA_DISABLED) {
@@ -4883,6 +4885,22 @@ void TextureStorage::render_target_set_use_hdr(RID p_render_target, bool p_use_h
 
 	rt->use_hdr = p_use_hdr;
 	_update_render_target(rt);
+}
+
+void TextureStorage::render_target_set_use_storage(RID p_render_target, bool p_use_storage) {
+	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
+	ERR_FAIL_NULL(rt);
+
+	if (p_use_storage == rt->use_storage) {
+		return;
+	}
+
+	// Mobile patch: only recreate the render target when the usage bits actually change (Forward+ always has storage).
+	const bool bits_changed = render_target_get_color_usage_bits(false, p_use_storage) != render_target_get_color_usage_bits(false, rt->use_storage);
+	rt->use_storage = p_use_storage;
+	if (bits_changed) {
+		_update_render_target(rt);
+	}
 }
 
 bool TextureStorage::render_target_is_using_hdr(RID p_render_target) const {
@@ -5495,12 +5513,21 @@ RD::DataFormat TextureStorage::render_target_get_color_format(bool p_use_hdr, bo
 	}
 }
 
-uint32_t TextureStorage::render_target_get_color_usage_bits(bool p_msaa) {
+uint32_t TextureStorage::render_target_get_color_usage_bits(bool p_msaa, bool p_storage) {
 	if (p_msaa) {
 		return RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
 	} else {
-		// FIXME: Storage bit should only be requested when FSR is required.
-		return RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+		// Mobile patch: on the Mobile renderer the storage bit is only requested for render targets that a spatial
+		// upscaler (FSR 1 / MetalFX spatial) writes into (RenderSceneBuffersRD::configure() sets p_storage). Storage images
+		// lose framebuffer compression (AFBC) on Mali, which made the final blit read ~0.4 ms slower at 1080p.
+		// Forward+ keeps the original behavior; "rendering/mobile_patches/legacy_flags" bit0 (1) restores it on Mobile as well
+		// (read when a render target is (re)created).
+		static const bool always_storage = OS::get_singleton()->get_current_rendering_method() != "mobile";
+		uint32_t bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+		if (p_storage || always_storage || (GLOBAL_GET_CACHED(int, "rendering/mobile_patches/legacy_flags") & 1)) {
+			bits |= RD::TEXTURE_USAGE_STORAGE_BIT;
+		}
+		return bits;
 	}
 }
 

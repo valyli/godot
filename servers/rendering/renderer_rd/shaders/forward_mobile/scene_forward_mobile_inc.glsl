@@ -233,6 +233,21 @@ bool sc_material_feedback() {
 	return ((sc_packed_2() >> 1) & 1U) != 0;
 }
 
+// Mobile patch: compile out omni/spot shadow code while no omni/spot light has cast shadows.
+bool sc_mp_no_positional_shadows() {
+	return ((sc_packed_2() >> 2) & 1U) != 0;
+}
+
+// Mobile patch: read omni/spot light data from the UBO copies instead of the SSBOs.
+bool sc_mp_light_ubo() {
+	return ((sc_packed_2() >> 3) & 1U) != 0;
+}
+
+// Mobile patch: return from omni/spot shading as soon as attenuation is zero.
+bool sc_mp_light_early_out() {
+	return ((sc_packed_2() >> 4) & 1U) != 0;
+}
+
 layout(constant_id = 3) const bool sc_emulate_point_size = false;
 
 #ifdef POINT_SIZE_USED
@@ -284,6 +299,60 @@ layout(set = 0, binding = 5, std430) restrict readonly buffer AreaLights {
 	LightData data[];
 }
 area_lights;
+
+// Mobile patch: UBO copies of the omni/spot light arrays (Qualcomm Adreno by default).
+// Same memory layout as LightData (224 bytes), with pad[2] written as vec2 so std140 matches std430.
+#define MP_MAX_UBO_LIGHTS 64
+
+struct LightDataUBO {
+	vec3 position;
+	float inv_radius;
+
+	vec3 direction;
+	float size;
+
+	vec3 color;
+	float attenuation;
+
+	mediump vec3 area_width;
+	float cone_attenuation;
+
+	mediump vec3 area_height;
+	float cone_angle;
+
+	float specular_amount;
+	float shadow_opacity;
+	vec2 pad;
+
+	vec4 atlas_rect;
+	mat4 shadow_matrix;
+	float shadow_bias;
+	float shadow_normal_bias;
+	float transmittance_bias;
+	float soft_shadow_size;
+	float soft_shadow_scale;
+	uint mask;
+	float volumetric_fog_energy;
+	uint bake_mode;
+	vec4 projector_rect;
+};
+
+layout(set = 0, binding = 18, std140) uniform OmniLightsUBO {
+	LightDataUBO data[MP_MAX_UBO_LIGHTS];
+}
+omni_lights_ubo;
+
+layout(set = 0, binding = 19, std140) uniform SpotLightsUBO {
+	LightDataUBO data[MP_MAX_UBO_LIGHTS];
+}
+spot_lights_ubo;
+
+// Used by scene_forward_lights_inc.glsl. Forward+ keeps the default definitions (plain SSBO access, shadows on).
+// The min() keeps the UBO side in bounds even if a driver evaluates both sides of ?: in the ubershader.
+#define MP_OMNI(m_idx, m_field) (sc_mp_light_ubo() ? omni_lights_ubo.data[min(m_idx, uint(MP_MAX_UBO_LIGHTS - 1))].m_field : omni_lights.data[m_idx].m_field)
+#define MP_SPOT(m_idx, m_field) (sc_mp_light_ubo() ? spot_lights_ubo.data[min(m_idx, uint(MP_MAX_UBO_LIGHTS - 1))].m_field : spot_lights.data[m_idx].m_field)
+#define MP_POSITIONAL_SHADOWS (!sc_mp_no_positional_shadows())
+#define MP_LIGHT_EARLY_OUT sc_mp_light_early_out()
 
 layout(set = 0, binding = 6, std430) restrict readonly buffer ReflectionProbeData {
 	ReflectionData data[];

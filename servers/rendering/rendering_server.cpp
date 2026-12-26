@@ -3696,6 +3696,12 @@ void RenderingServer::init() {
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality.mobile", 0);
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/16_bits", true);
 
+	// Mobile patch: Mobile renderer changes for phone GPUs, each with a bit to restore the stock behavior (0 = all
+	// patches on). 1 = render target always has the storage bit, 4 = full shadow atlas clear on every GPU, 8 = in-place
+	// shadow clear on every GPU, 16 = tonemap as a subpass of the opaque pass, 32 = omni/spot shadow code always
+	// compiled in, 64 = omni/spot lights from SSBOs on Qualcomm, 128 = omni/spot lights from UBOs on every GPU.
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/mobile_patches/legacy_flags", PROPERTY_HINT_FLAGS, "Render Target Storage Bit:1,Unused:2,Full Shadow Atlas Clear:4,In-Place Shadow Clear On All GPUs:8,Tonemap Subpass:16,Positional Shadow Code Always:32,Light SSBO On Adreno:64,Light UBO On All GPUs:128"), 0);
+
 	GLOBAL_DEF_RST(PropertyInfo(Variant::BOOL, "rendering/lights_and_shadows/multi_bounce_occlusion/enabled"), false);
 
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/positional_shadow/soft_shadow_filter_quality", PROPERTY_HINT_ENUM, "Hard (Fastest),Soft Very Low (Faster),Soft Low (Fast),Soft Medium (Average),Soft High (Slow),Soft Ultra (Slowest)"), 2);
