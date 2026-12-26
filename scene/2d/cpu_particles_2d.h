@@ -150,6 +150,8 @@ private:
 	DrawOrder draw_order = DRAW_ORDER_INDEX;
 
 	Ref<Texture2D> texture;
+	// EXP-0078: triangles (texture pixel coords) drawn instead of the full quad; empty = quad.
+	Vector<Vector2> fill_polygon;
 
 	////////
 
@@ -257,6 +259,9 @@ public:
 
 	void set_texture(const Ref<Texture2D> &p_texture);
 	Ref<Texture2D> get_texture() const;
+
+	void set_fill_polygon(const Vector<Vector2> &p_polygon);
+	Vector<Vector2> get_fill_polygon() const;
 
 	void set_use_fixed_seed(bool p_use_fixed_seed);
 	bool get_use_fixed_seed() const;

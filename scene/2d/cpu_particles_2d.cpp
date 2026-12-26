@@ -191,6 +191,43 @@ void CPUParticles2D::_update_mesh_texture() {
 		tex_size = Size2(1, 1);
 	}
 
+	AtlasTexture *atlas_texture = Object::cast_to<AtlasTexture>(*texture);
+
+	if (fill_polygon.size() >= 3 && fill_polygon.size() % 3 == 0 && tex_size.x > 0 && tex_size.y > 0) {
+		// Only the covered part of the texture is rasterized: fewer blended fragments for sprites with large transparent margins.
+		Rect2 uv_rect(0, 0, 1, 1);
+		if (atlas_texture && atlas_texture->get_atlas().is_valid()) {
+			Rect2 region_rect = atlas_texture->get_region();
+			Size2 atlas_size = atlas_texture->get_atlas()->get_size();
+			uv_rect = Rect2(region_rect.position / atlas_size, region_rect.size / atlas_size);
+		}
+		const int n = fill_polygon.size();
+		Vector<Vector2> p_vertices;
+		Vector<Vector2> p_uvs;
+		Vector<Color> p_colors;
+		Vector<int> p_indices;
+		p_vertices.resize(n);
+		p_uvs.resize(n);
+		p_colors.resize(n);
+		p_indices.resize(n);
+		for (int i = 0; i < n; i++) {
+			const Vector2 p = fill_polygon[i];
+			p_vertices.write[i] = p - tex_size * 0.5;
+			p_uvs.write[i] = uv_rect.position + p / tex_size * uv_rect.size;
+			p_colors.write[i] = Color(1, 1, 1, 1);
+			p_indices.write[i] = i;
+		}
+		Array arr;
+		arr.resize(RSE::ARRAY_MAX);
+		arr[RSE::ARRAY_VERTEX] = p_vertices;
+		arr[RSE::ARRAY_TEX_UV] = p_uvs;
+		arr[RSE::ARRAY_COLOR] = p_colors;
+		arr[RSE::ARRAY_INDEX] = p_indices;
+		RS::get_singleton()->mesh_clear(mesh);
+		RS::get_singleton()->mesh_add_surface_from_arrays(mesh, RSE::PRIMITIVE_TRIANGLES, arr);
+		return;
+	}
+
 	Vector<Vector2> vertices = {
 		-tex_size * 0.5,
 		-tex_size * 0.5 + Vector2(tex_size.x, 0),
@@ -199,7 +236,6 @@ void CPUParticles2D::_update_mesh_texture() {
 	};
 
 	Vector<Vector2> uvs;
-	AtlasTexture *atlas_texture = Object::cast_to<AtlasTexture>(*texture);
 	if (atlas_texture && atlas_texture->get_atlas().is_valid()) {
 		Rect2 region_rect = atlas_texture->get_region();
 		Size2 atlas_size = atlas_texture->get_atlas()->get_size();
@@ -279,6 +315,15 @@ void CPUParticles2D::_refresh_interpolation_state() {
 	_interpolation_data.interpolated_follow = follow;
 
 	set_physics_process_internal(_interpolation_data.interpolated_follow);
+}
+
+void CPUParticles2D::set_fill_polygon(const Vector<Vector2> &p_polygon) {
+	fill_polygon = p_polygon;
+	_update_mesh_texture();
+}
+
+Vector<Vector2> CPUParticles2D::get_fill_polygon() const {
+	return fill_polygon;
 }
 
 Ref<Texture2D> CPUParticles2D::get_texture() const {
@@ -1522,6 +1567,8 @@ void CPUParticles2D::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("get_draw_order"), &CPUParticles2D::get_draw_order);
 
+	ClassDB::bind_method(D_METHOD("set_fill_polygon", "polygon"), &CPUParticles2D::set_fill_polygon);
+	ClassDB::bind_method(D_METHOD("get_fill_polygon"), &CPUParticles2D::get_fill_polygon);
 	ClassDB::bind_method(D_METHOD("set_texture", "texture"), &CPUParticles2D::set_texture);
 	ClassDB::bind_method(D_METHOD("get_texture"), &CPUParticles2D::get_texture);
 
@@ -1530,6 +1577,7 @@ void CPUParticles2D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "emitting", PROPERTY_HINT_ONESHOT), "set_emitting", "is_emitting");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "amount", PROPERTY_HINT_RANGE, "1,1000000,1,exp"), "set_amount", "get_amount"); // FIXME: Evaluate support for `exp` in integer properties, or remove this.
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "texture", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_texture", "get_texture");
+	ADD_PROPERTY(PropertyInfo(Variant::PACKED_VECTOR2_ARRAY, "fill_polygon"), "set_fill_polygon", "get_fill_polygon");
 	ADD_GROUP("Time", "");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lifetime", PROPERTY_HINT_RANGE, "0.01,600.0,0.01,or_greater,exp,suffix:s"), "set_lifetime", "get_lifetime");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "one_shot"), "set_one_shot", "get_one_shot");
