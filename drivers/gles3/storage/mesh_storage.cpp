@@ -32,6 +32,7 @@
 
 #ifdef GLES3_ENABLED
 
+#include "core/config/project_settings.h"
 #include "drivers/gles3/storage/config.h"
 #include "drivers/gles3/storage/texture_storage.h"
 #include "drivers/gles3/storage/utilities.h"
@@ -1602,6 +1603,13 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 			multimesh->buffer[i] = 0;
 		}
 	}
+	for (int i = 0; i < MultiMesh::UPLOAD_RING_SIZE; i++) {
+		if (multimesh->upload_ring[i] != 0) {
+			GLES3::Utilities::get_singleton()->buffer_free_data(multimesh->upload_ring[i]);
+			multimesh->upload_ring[i] = 0;
+		}
+	}
+	multimesh->upload_ring_pos = 0;
 
 	if (multimesh->data_cache_dirty_regions) {
 		memdelete_arr(multimesh->data_cache_dirty_regions);
@@ -2029,6 +2037,33 @@ Color MeshStorage::_multimesh_instance_get_custom_data(RID p_multimesh, int p_in
 	return c;
 }
 
+void MeshStorage::_multimesh_upload_whole(MultiMesh *p_multimesh, int p_buffer_index, const float *p_data, uint32_t p_bytes, bool p_uses_motion_vectors) {
+	if (p_uses_motion_vectors || !GLOBAL_GET_CACHED(bool, "rendering/gl_compatibility/exp0078_multimesh_upload_ring")) {
+		glBindBuffer(GL_ARRAY_BUFFER, p_multimesh->buffer[p_buffer_index]);
+		glBufferData(GL_ARRAY_BUFFER, p_bytes, p_data, GL_STATIC_DRAW);
+		glBindBuffer(GL_ARRAY_BUFFER, 0);
+		return;
+	}
+	// EXP-0078: write into the ring buffer used UPLOAD_RING_SIZE uploads ago and swap it in. Re-specifying the buffer the
+	// GPU may still be reading (above) makes the driver allocate new storage for it on every upload.
+	GLuint &spare = p_multimesh->upload_ring[p_multimesh->upload_ring_pos];
+	if (spare != 0 && GLES3::Utilities::get_singleton()->buffer_get_size(spare) != p_bytes) {
+		GLES3::Utilities::get_singleton()->buffer_free_data(spare);
+		spare = 0;
+	}
+	if (spare == 0) {
+		glGenBuffers(1, &spare);
+		glBindBuffer(GL_ARRAY_BUFFER, spare);
+		GLES3::Utilities::get_singleton()->buffer_allocate_data(GL_ARRAY_BUFFER, spare, p_bytes, p_data, GL_STREAM_DRAW, "MultiMesh upload ring buffer");
+	} else {
+		glBindBuffer(GL_ARRAY_BUFFER, spare);
+		glBufferSubData(GL_ARRAY_BUFFER, 0, p_bytes, p_data);
+	}
+	glBindBuffer(GL_ARRAY_BUFFER, 0);
+	SWAP(spare, p_multimesh->buffer[p_buffer_index]);
+	p_multimesh->upload_ring_pos = (p_multimesh->upload_ring_pos + 1) % MultiMesh::UPLOAD_RING_SIZE;
+}
+
 void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_buffer) {
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL(multimesh);
@@ -2082,9 +2117,7 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 
 		multimesh->data_cache.resize(multimesh->instances * (int)multimesh->stride_cache);
 		const float *r = multimesh->data_cache.ptr();
-		glBindBuffer(GL_ARRAY_BUFFER, multimesh->buffer[buffer_index]);
-		glBufferData(GL_ARRAY_BUFFER, multimesh->data_cache.size() * sizeof(float), r, GL_STATIC_DRAW);
-		glBindBuffer(GL_ARRAY_BUFFER, 0);
+		_multimesh_upload_whole(multimesh, buffer_index, r, multimesh->data_cache.size() * sizeof(float), uses_motion_vectors);
 
 	} else {
 		// If we have a data cache, just update it.
@@ -2095,9 +2128,7 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 		// Only Transform is being used, so we can upload directly.
 		ERR_FAIL_COND(p_buffer.size() != (multimesh->instances * (int)multimesh->stride_cache));
 		const float *r = p_buffer.ptr();
-		glBindBuffer(GL_ARRAY_BUFFER, multimesh->buffer[buffer_index]);
-		glBufferData(GL_ARRAY_BUFFER, p_buffer.size() * sizeof(float), r, GL_STATIC_DRAW);
-		glBindBuffer(GL_ARRAY_BUFFER, 0);
+		_multimesh_upload_whole(multimesh, buffer_index, r, p_buffer.size() * sizeof(float), uses_motion_vectors);
 	}
 
 	multimesh->buffer_set = true;

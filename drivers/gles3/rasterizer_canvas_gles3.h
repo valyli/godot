@@ -286,7 +286,20 @@ public:
 		GLuint state_ubo = 0;
 		uint64_t last_frame_used = -3;
 		GLsync fence = GLsync();
+		// EXP-0078 frame-shared mode: every canvas_render_items() call in one frame uses this same DataBuffer;
+		// calls after the first get their own state UBO from here, and the light UBO is only written once.
+		LocalVector<GLuint> extra_state_ubos;
+		uint32_t calls = 0;
+		bool light_used = false;
 	};
+
+	// EXP-0078 frame-shared mode: one fence per frame instead of one per canvas_render_items() call.
+	struct FrameFence {
+		uint64_t frame = 0;
+		GLsync fence = GLsync();
+	};
+	static constexpr uint32_t FRAME_FENCE_COUNT = 4;
+	static constexpr uint32_t MAX_CALLS_PER_DATA_BUFFER = 32;
 
 	struct State {
 		LocalVector<DataBuffer> canvas_instance_data_buffers;
@@ -295,6 +308,11 @@ public:
 		uint32_t current_instance_buffer_index = 0;
 		uint32_t current_batch_index = 0;
 		uint32_t last_item_index = 0;
+
+		FrameFence frame_fences[FRAME_FENCE_COUNT];
+		uint64_t shared_frame = UINT64_MAX; // Frame the current DataBuffer was taken for in frame-shared mode.
+		uint64_t mode_frame = UINT64_MAX; // Frame the mode below was read in.
+		bool frame_shared_mode = false;
 
 		InstanceData *instance_data_array = nullptr;
 
@@ -362,6 +380,8 @@ public:
 	void _new_batch(bool &r_batch_broken);
 	void _add_to_batch(uint32_t &r_index, bool &r_batch_broken);
 	void _allocate_instance_data_buffer();
+	bool _frame_shared_acquire(bool p_may_use_lights, GLuint &r_state_ubo);
+	bool _frame_fence_done(uint64_t p_frame, bool p_wait);
 	void _allocate_instance_buffer();
 	void _enable_attributes(uint32_t p_start, bool p_primitive, uint32_t p_rate = 1);
 

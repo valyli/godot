@@ -359,7 +359,12 @@ void AnimationPlayer::_blend_post_process() {
 					emit_signal(SceneStringName(animation_changed), old, new_name);
 				}
 			} else {
-				_clear_caches(clear_cache_on_stop);
+				// EXP-0078: with manual advance() (ANIMATION_CALLBACK_MODE_PROCESS_MANUAL) a finished one-shot animation
+				// reaches the end again on every call; clearing the track cache each time made the next advance() rebuild it
+				// (resolve every node path) once per frame. Only clear when the animation actually stops here.
+				if (playing) {
+					_clear_caches(clear_cache_on_stop);
+				}
 				playing = false;
 				_set_process(false);
 				if (end_notify) {

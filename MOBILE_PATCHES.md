@@ -9,7 +9,7 @@ scons platform=android target=template_release arch=arm64 generate_apk=yes
 # 产物 bin/android_release.apk → 导出预设里 custom_template/release 指向它
 ```
 
-只改 Mobile 渲染器（Vulkan）。Forward+、兼容渲染器（OpenGL ES）、桌面平台行为不变。
+前五项只改 Mobile 渲染器（Vulkan），Forward+、兼容渲染器（OpenGL ES）、桌面平台行为不变。文末「2D 游戏补丁」一节另有四项，改的是 CPUParticles2D、AnimationPlayer 和兼容渲染器，是把一款 Unity 2D 跑酷游戏移植到 Godot 时加的；其中两项要在工程设置里打开才生效，另外两项对没用到的项目没有影响。
 
 ## 一个开关退回原版
 
@@ -110,3 +110,60 @@ scons platform=android target=template_release arch=arm64 generate_apk=yes
 - [ ] 同机位各截一张图做对比：静态画面应该逐像素一致，只有粒子、动画这类随机内容会有差别。
 - [ ] 至少覆盖一台 Mali 和一台高通。手机会降频，比较时只看两段频率相同的对。
 - [ ] 想看是哪一步省的：导出包里打开工程设置 `debug/settings/stdout/print_gpu_profile`，每帧会输出各渲染通道的 GPU 时间，看"Render Shadows""Render Opaque + Transparent""Tonemap"各花多少。
+
+## 2D 游戏补丁（兼容渲染器）
+
+来源：把开源 Unity 2D 跑酷游戏 RedRunner 移植到 Godot 4.8（兼容渲染器，OpenGL ES 3），在两台安卓手机上和 Unity 原版对比时找到的开销。Mali-G57（A15 档）、Snapdragon 8 Elite（S25 档），屏幕都固定 60 Hz。
+
+### 6. CPUParticles2D 填充轮廓（`fill_polygon`）
+- **改了什么**：新属性 `fill_polygon`（贴图像素坐标的三角形列表）。设了就用这组三角形画每个粒子，不再画整张贴图的四边形，边上大片透明的贴图（云、烟）少混合很多像素。支持图集贴图。不设就是原版。
+- **怎么用**：给贴图算一组贴着不透明区域的三角形（例如按高度切 16 条、每条只盖有像素的一段、再外扩 3 像素盖住过滤边），写进粒子节点。
+- **实测**：同一帧开、关逐像素比，只有几十个像素差 1（满分 255）。和其他 2D 优化一起，A15 从 43.6～48.0 fps 提到和 Unity 持平的 59.8 fps。
+
+### 7. 手动推进的 AnimationPlayer 播完后不再每帧重建轨道缓存
+- **改了什么**：`callback_mode_process = MANUAL`、每帧调 `advance()` 时，一段已播完的单次动画每次都会"再到一次结尾"，原版每次都清空轨道缓存，下一次 `advance()` 又按节点路径全部重新解析一遍。现在只在动画真的在这一次停下时才清。
+- **对哪类项目**：用手动推进驱动很多角色 / 道具动画的项目。
+- **实测**：本机 60 秒内缓存重建从 20079 次降到 27 次。
+- **副作用**：无；自动推进的项目走的是同一条停止逻辑，行为不变。
+
+### 8. 一帧所有画布层共用一块数据缓冲、整帧一个同步点（`rendering/gl_compatibility/exp0078_frame_shared_buffers`）
+- **改了什么**：原版每个 CanvasLayer 渲染完都插一个 GPU 同步点（fence），并换一块新的实例数据缓冲（每块约 2 MB）。层多的 2D 游戏（RedRunner 有 16 层）每帧就是 16 个同步点、十几块缓冲轮着用。打开后一帧内所有层接着往同一块缓冲里写、整帧只插一个同步点，同步点按 4 帧轮换；中途关掉时先 `glFinish` 再退回原版做法，等待同步点时带 `GL_SYNC_FLUSH_COMMANDS_BIT`。
+- **默认**：关（`false`）。每帧读取，运行中切换下一帧生效。
+- **对哪类 GPU**：所有 GPU；Mali 驱动后台线程受益最明显。
+
+### 9. 粒子 / MultiMesh 数据轮换上传（`rendering/gl_compatibility/exp0078_multimesh_upload_ring`）
+- **改了什么**：原版每帧用 `glBufferData` 重新分配 MultiMesh 的实例缓冲（CPUParticles2D 每帧都会更新）。打开后每个 MultiMesh 多备 3 块缓冲，每帧写进 GPU 已经用完的那块再换上，不再每帧重新分配。
+- **默认**：关（`false`）。每帧读取。
+- **副作用**：每个 MultiMesh 多占 3 块同样大小的显存。
+
+**第 8、9 项合在一起**（同一个包里开、关交替各跑两次，每次约 3 分钟，取 60～180 秒的线程 CPU）：
+
+| 手机 | 指标 | 关（原版） | 开 | Unity 原版 |
+|---|---|---|---|---|
+| Mali-G57 | Mali 驱动后台线程 CPU | 35.4% | **12.0%** | 6.9% |
+| Mali-G57 | 渲染主线程 CPU | 60.5% | 54.9% | 46.7% |
+| Mali-G57 | 整个进程 CPU | 112.1% | **84.7%** | 81.6% |
+| Mali-G57 | 图形内存 | 213.1 MiB | **137.2 MiB** | 221.0 MiB |
+| Mali-G57 | 帧率 | 59.7 | 59.8 | 59.6 |
+| Snapdragon 8 Elite | 渲染主线程 CPU | 29.8% | 25.9% | 20.7% |
+| Snapdragon 8 Elite | 整个进程 CPU | 33.3% | **29.6%** | 39.9% |
+| Snapdragon 8 Elite | 图形内存 | 169.1 MiB | **120.7 MiB** | 185.7 MiB |
+| Snapdragon 8 Elite | 帧率 | 59.9 | 59.9 | 59.9 |
+
+- 帧率本来就满 60，这两项省的是 CPU 和内存（手机发热、耗电、后台被杀的概率）。
+- 打开后 Mali-G57 上整个进程的 CPU 和 Unity 基本持平，图形内存比 Unity 少约 84 MiB。
+
+**怎么打开**：用本分支编的导出模板，在 `project.godot` 的 `[rendering]` 里加：
+
+```ini
+gl_compatibility/exp0078_frame_shared_buffers=true
+gl_compatibility/exp0078_multimesh_upload_ring=true
+```
+
+原版引擎不认这两个设置，会直接忽略。
+
+**检查清单**
+- [ ] 项目用的是**兼容渲染器**（`gl_compatibility`）。Mobile / Forward+ 不受影响。
+- [ ] 打开后在同一次启动里用 `ProjectSettings.set_setting(...)` 开、关交替几轮，看 `/proc/<pid>/task/*/stat` 里渲染线程和驱动线程（Mali 上叫 `mali-cmar-backe`）的 CPU。
+- [ ] 同机位开、关各截一张图，画面应该一致。
+- [ ] 有自己写的 GL 扩展、在画布层之间读回 GPU 结果的，先保持关闭测一遍。

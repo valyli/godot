@@ -98,6 +98,12 @@ public:
 		buffer_allocs_cache[p_id] = resource_allocation;
 	}
 
+	// Size passed to buffer_allocate_data(), 0 if the buffer is not tracked.
+	_FORCE_INLINE_ uint32_t buffer_get_size(GLuint p_id) const {
+		const ResourceAllocation *a = buffer_allocs_cache.getptr(p_id);
+		return a ? a->size : 0;
+	}
+
 	_FORCE_INLINE_ void buffer_free_data(GLuint p_id) {
 		ERR_FAIL_COND(!buffer_allocs_cache.has(p_id));
 		glDeleteBuffers(1, &p_id);

@@ -115,7 +115,34 @@ void RasterizerCanvasGLES3::canvas_render_items(RID p_to_render_target, Item *p_
 	// Clear out any state that may have been left from the 3D pass.
 	reset_canvas();
 
-	if (state.canvas_instance_data_buffers[state.current_data_buffer_index].fence != GLsync()) {
+	// EXP-0078: by default every call takes its own DataBuffer and ends with a fence. A frame with many canvas layers
+	// then issues one fence per layer and keeps about (layers x 3) DataBuffers (2 MB instance buffer each) alive.
+	// The frame-shared mode lets all calls of one frame share a DataBuffer and fences once per frame.
+	// The mode is read once per frame so it cannot change between two calls of the same frame.
+	if (state.mode_frame != RSG::rasterizer->get_frame_number()) {
+		state.mode_frame = RSG::rasterizer->get_frame_number();
+		const bool shared = GLOBAL_GET_CACHED(bool, "rendering/gl_compatibility/exp0078_frame_shared_buffers");
+		if (!shared && state.shared_frame != UINT64_MAX) {
+			// Leaving frame-shared mode: DataBuffers used in it carry no per-buffer fence, which the per-call mode below
+			// would read as "free". Wait for the GPU once so they really are.
+			glFinish();
+			for (uint32_t i = 0; i < FRAME_FENCE_COUNT; i++) {
+				if (state.frame_fences[i].fence != GLsync()) {
+					glDeleteSync(state.frame_fences[i].fence);
+				}
+				state.frame_fences[i] = FrameFence();
+			}
+			state.shared_frame = UINT64_MAX;
+			state.current_data_buffer_index = (state.current_data_buffer_index + 1) % state.canvas_instance_data_buffers.size();
+			state.current_instance_buffer_index = 0;
+		}
+		state.frame_shared_mode = shared;
+	}
+	const bool frame_shared = state.frame_shared_mode;
+	GLuint state_ubo = 0;
+	if (frame_shared) {
+		_frame_shared_acquire(p_light_list != nullptr || p_directional_light_list != nullptr, state_ubo);
+	} else if (state.canvas_instance_data_buffers[state.current_data_buffer_index].fence != GLsync()) {
 		GLint syncStatus;
 		glGetSynciv(state.canvas_instance_data_buffers[state.current_data_buffer_index].fence, GL_SYNC_STATUS, 1, nullptr, &syncStatus);
 		if (syncStatus == GL_UNSIGNALED) {
@@ -291,6 +318,7 @@ void RasterizerCanvasGLES3::canvas_render_items(RID p_to_render_target, Item *p_
 	}
 
 	if (light_count > 0) {
+		state.canvas_instance_data_buffers[state.current_data_buffer_index].light_used = true;
 		glBindBufferBase(GL_UNIFORM_BUFFER, LIGHT_UNIFORM_LOCATION, state.canvas_instance_data_buffers[state.current_data_buffer_index].light_ubo);
 
 #ifdef WEB_ENABLED
@@ -373,7 +401,10 @@ void RasterizerCanvasGLES3::canvas_render_items(RID p_to_render_target, Item *p_
 
 		state_buffer.tex_to_sdf = 1.0 / ((canvas_scale.x + canvas_scale.y) * 0.5);
 
-		glBindBufferBase(GL_UNIFORM_BUFFER, BASE_UNIFORM_LOCATION, state.canvas_instance_data_buffers[state.current_data_buffer_index].state_ubo);
+		if (!frame_shared) {
+			state_ubo = state.canvas_instance_data_buffers[state.current_data_buffer_index].state_ubo;
+		}
+		glBindBufferBase(GL_UNIFORM_BUFFER, BASE_UNIFORM_LOCATION, state_ubo);
 		glBufferData(GL_UNIFORM_BUFFER, sizeof(StateBuffer), &state_buffer, GL_STREAM_DRAW);
 
 		glBindBuffer(GL_UNIFORM_BUFFER, 0);
@@ -408,7 +439,9 @@ void RasterizerCanvasGLES3::canvas_render_items(RID p_to_render_target, Item *p_
 	Item *canvas_group_owner = nullptr;
 	bool skip_item = false;
 
-	state.last_item_index = 0;
+	if (!frame_shared) {
+		state.last_item_index = 0; // In frame-shared mode later calls keep appending after the earlier ones.
+	}
 
 	while (ci) {
 		if (ci->copy_back_buffer && canvas_group_owner == nullptr) {
@@ -565,12 +598,120 @@ void RasterizerCanvasGLES3::canvas_render_items(RID p_to_render_target, Item *p_
 		RenderingServerDefault::redraw_request();
 	}
 
+	if (frame_shared) {
+		// The fence and the move to the next DataBuffer happen in the first call of the next frame.
+		reset_canvas();
+		return;
+	}
+
 	state.canvas_instance_data_buffers[state.current_data_buffer_index].fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 
 	// Clear out state used in 2D pass
 	reset_canvas();
 	state.current_data_buffer_index = (state.current_data_buffer_index + 1) % state.canvas_instance_data_buffers.size();
 	state.current_instance_buffer_index = 0;
+}
+
+// True when the GPU has finished the commands of p_frame (frame-shared mode). With p_wait, blocks until it has.
+bool RasterizerCanvasGLES3::_frame_fence_done(uint64_t p_frame, bool p_wait) {
+	for (uint32_t i = 0; i < FRAME_FENCE_COUNT; i++) {
+		FrameFence &ff = state.frame_fences[i];
+		if (ff.frame != p_frame || ff.fence == GLsync()) {
+			continue;
+		}
+		GLint status;
+		glGetSynciv(ff.fence, GL_SYNC_STATUS, 1, nullptr, &status);
+		if (status == GL_SIGNALED) {
+			return true;
+		}
+		if (!p_wait) {
+			return false;
+		}
+#ifndef WEB_ENABLED
+		// The fence may not have been flushed yet (it is created lazily, see _frame_shared_acquire), hence the flush bit.
+		glClientWaitSync(ff.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 100000000); // wait for up to 100ms, same as the per-call mode
+#endif
+		return true;
+	}
+	// No fence left for that frame: it was waited on before its slot was recycled (see below), so it is done.
+	return true;
+}
+
+// Frame-shared mode: picks the DataBuffer and state UBO for this canvas_render_items() call.
+// Returns true when the call continues the DataBuffer already used earlier in this frame.
+bool RasterizerCanvasGLES3::_frame_shared_acquire(bool p_may_use_lights, GLuint &r_state_ubo) {
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	if (state.shared_frame == frame) {
+		DataBuffer &db = state.canvas_instance_data_buffers[state.current_data_buffer_index];
+		if (db.calls < MAX_CALLS_PER_DATA_BUFFER && !(p_may_use_lights && db.light_used)) {
+			// Each call needs its own state UBO: draws of the earlier calls may not have run on the GPU yet.
+			const uint32_t extra = db.calls - 1;
+			if (extra >= db.extra_state_ubos.size()) {
+				GLuint ubo;
+				glGenBuffers(1, &ubo);
+				glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+				GLES3::Utilities::get_singleton()->buffer_allocate_data(GL_UNIFORM_BUFFER, ubo, sizeof(StateBuffer), nullptr, GL_STREAM_DRAW, "2D State UBO[" + itos(state.current_data_buffer_index) + "][" + itos(extra + 1) + "]");
+				glBindBuffer(GL_UNIFORM_BUFFER, 0);
+				db.extra_state_ubos.push_back(ubo);
+			}
+			r_state_ubo = db.extra_state_ubos[extra];
+			db.calls++;
+			return true;
+		}
+		// This DataBuffer is full for this frame (or its light UBO is taken); continue in the next one.
+	} else if (state.shared_frame != UINT64_MAX) {
+		// First call of a new frame: one fence covers everything submitted for the previous frame.
+		uint32_t slot = 0;
+		for (uint32_t i = 1; i < FRAME_FENCE_COUNT; i++) {
+			if (state.frame_fences[i].frame < state.frame_fences[slot].frame) {
+				slot = i;
+			}
+		}
+		FrameFence &ff = state.frame_fences[slot];
+		if (ff.fence != GLsync()) {
+			_frame_fence_done(ff.frame, true); // Oldest fence, normally long signaled; required by the "no fence left" rule.
+			glDeleteSync(ff.fence);
+		}
+		ff.frame = state.shared_frame;
+		ff.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	}
+	if (state.shared_frame != UINT64_MAX) {
+		state.current_data_buffer_index = (state.current_data_buffer_index + 1) % state.canvas_instance_data_buffers.size();
+	}
+
+	DataBuffer *db = &state.canvas_instance_data_buffers[state.current_data_buffer_index];
+	bool usable;
+	if (db->fence != GLsync()) {
+		// Last used by the per-call mode.
+		GLint status;
+		glGetSynciv(db->fence, GL_SYNC_STATUS, 1, nullptr, &status);
+		usable = status == GL_SIGNALED || db->last_frame_used + 2 < frame;
+		if (usable) {
+#ifndef WEB_ENABLED
+			if (status != GL_SIGNALED) {
+				glClientWaitSync(db->fence, GL_SYNC_FLUSH_COMMANDS_BIT, 100000000);
+			}
+#endif
+			glDeleteSync(db->fence);
+			db->fence = GLsync();
+		}
+	} else if (db->last_frame_used == frame) {
+		usable = false; // Went all the way round the ring within this frame.
+	} else {
+		usable = _frame_fence_done(db->last_frame_used, db->last_frame_used + 2 < frame);
+	}
+	if (!usable) {
+		_allocate_instance_data_buffer();
+		db = &state.canvas_instance_data_buffers[state.current_data_buffer_index];
+	}
+	db->last_frame_used = frame;
+	db->calls = 1;
+	db->light_used = false;
+	state.shared_frame = frame;
+	state.current_instance_buffer_index = 0;
+	state.last_item_index = 0;
+	r_state_ubo = db->state_ubo;
+	return false;
 }
 
 void RasterizerCanvasGLES3::_render_items(RID p_to_render_target, int p_item_count, const Transform2D &p_canvas_transform_inverse, Light *p_lights, bool &r_sdf_used, bool p_to_backbuffer, RenderingServerTypes::RenderInfo *r_render_info, bool p_backbuffer_has_mipmaps) {
@@ -2933,6 +3074,14 @@ RasterizerCanvasGLES3::~RasterizerCanvasGLES3() {
 		}
 		if (state.canvas_instance_data_buffers[i].state_ubo) {
 			GLES3::Utilities::get_singleton()->buffer_free_data(state.canvas_instance_data_buffers[i].state_ubo);
+		}
+		for (GLuint ubo : state.canvas_instance_data_buffers[i].extra_state_ubos) {
+			GLES3::Utilities::get_singleton()->buffer_free_data(ubo);
+		}
+	}
+	for (uint32_t i = 0; i < FRAME_FENCE_COUNT; i++) {
+		if (state.frame_fences[i].fence != GLsync()) {
+			glDeleteSync(state.frame_fences[i].fence);
 		}
 	}
 }

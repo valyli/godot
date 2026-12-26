@@ -213,6 +213,11 @@ struct MultiMesh {
 	GLuint buffer[2] = { 0, 0 };
 	int current_buffer = 0;
 	int prev_buffer = 0;
+	// EXP-0078: buffers rotated with buffer[] when the whole buffer is replaced every frame (CPUParticles2D),
+	// so each upload goes into a buffer the GPU finished with a few frames ago instead of reallocating one in use.
+	static constexpr int UPLOAD_RING_SIZE = 3;
+	GLuint upload_ring[UPLOAD_RING_SIZE] = { 0, 0, 0 };
+	int upload_ring_pos = 0;
 	uint64_t last_change = 0;
 
 	bool dirty = false;
@@ -555,6 +560,7 @@ public:
 	virtual RID _multimesh_get_command_buffer_rd_rid(RID p_multimesh) const override;
 	virtual RID _multimesh_get_buffer_rd_rid(RID p_multimesh) const override;
 	virtual Vector<float> _multimesh_get_buffer(RID p_multimesh) const override;
+	void _multimesh_upload_whole(MultiMesh *p_multimesh, int p_buffer_index, const float *p_data, uint32_t p_bytes, bool p_uses_motion_vectors);
 
 	virtual void _multimesh_set_visible_instances(RID p_multimesh, int p_visible) override;
 	virtual int _multimesh_get_visible_instances(RID p_multimesh) const override;
