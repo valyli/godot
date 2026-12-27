@@ -206,3 +206,10 @@ gl_compatibility/exp0078_multimesh_upload_ring=true
 - **默认**：关（设置不存在或为 0）。关着时每帧只多一次布尔判断；每 60 帧读一次设置，运行中设成大于 0 就开始计时。打开后渲染主线程多约 0.8 个点。
 - **改了哪里**：`main/main.cpp`、`scene/main/scene_tree.cpp`、`servers/rendering/rendering_server_default.cpp`、`servers/rendering/renderer_canvas_cull.cpp`、`drivers/gles3/rasterizer_canvas_gles3.cpp` 里加计时范围，不改任何行为。
 - **用它看到的**（Snapdragon 8 Elite，每帧 CPU 微秒）：主循环 3578 + 帧间 334，合计约 3.9 ms，和系统逐线程统计的主线程占用（23.5%）对得上。其中逻辑 1333（动画器 454、物理回调 214、粒子碰撞模拟 138）、画面 1290（画布遍历约 414、整理批次并提交 495、其中提交 288）、物理 889。Mali-G57 上主循环 8044、帧间 884，逻辑 3143、画面 3441、物理 1390。下一步值得写成 C++ 的是动画推进、画布遍历、粒子碰撞模拟、物理回调，合计约占主线程三分之一。
+
+### 12. 迁移游戏用的 Unity 粒子碰撞（同一模块 `modules/u_animator_core`，类 `UPsCollide`）
+- **是什么**：Godot 的 `CPUParticles2D` 没有 Unity ParticleSystem 的 Collision 模块（粒子打到场景里的碰撞体后反弹、减速）。RedRunner 的 Godot 版用一个 GDScript 节点自己模拟粒子并逐个发射线检测；这个类把它逐行移植成 C++：发射规则、随机数调用顺序、射线查询、反弹 / 减速、绘制都一样。没有活着的粒子、也没在播放时直接返回，不再每帧重画。
+- **不是通用功能**：参数从 `CPUParticles2D` 的 meta `ucollide`（`[bounce, dampen, radius_scale, mask]`）读，接口（`setup()` / `play()` / `stop()` / `emit()` / `is_alive()`）按迁移项目的脚本设计。
+- **回退**：脚本先查 `ClassDB.class_exists("UPsCollide")`，原版引擎上走原来的 GDScript；项目设置 `u/ps_native=false` 也可以关。
+- **验证**：同一随机种子、固定 60 帧，C++ 版和 GDScript 版逐粒子对比（`dump_parts()`），所有粒子位置的摘要完全一样；游戏 20 个场景测试 20/20 一致。
+- **实测**（Mali-G57，第 11 项分段计时，每帧 CPU 微秒中位数）：粒子碰撞 345 → **35**（−90%）。不开计时的正式局，渲染主线程 CPU 比 Unity 原版从 +12% 降到 +8.4%（51.0% 对 47.0%，两次 +7.9%、+8.9%）；Mali-G68 −6%、Snapdragon 8 Elite −2%。
