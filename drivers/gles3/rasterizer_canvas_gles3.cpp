@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "rasterizer_canvas_gles3.h"
+#include "core/os/exp0078_prof.h"
 
 #ifdef GLES3_ENABLED
 
@@ -717,7 +718,9 @@ bool RasterizerCanvasGLES3::_frame_shared_acquire(bool p_may_use_lights, GLuint 
 void RasterizerCanvasGLES3::_render_items(RID p_to_render_target, int p_item_count, const Transform2D &p_canvas_transform_inverse, Light *p_lights, bool &r_sdf_used, bool p_to_backbuffer, RenderingServerTypes::RenderInfo *r_render_info, bool p_backbuffer_has_mipmaps) {
 	GLES3::MaterialStorage *material_storage = GLES3::MaterialStorage::get_singleton();
 
+	Exp0078Prof::Scope _exp(Exp0078Prof::GL_BEGIN);
 	canvas_begin(p_to_render_target, p_to_backbuffer, p_backbuffer_has_mipmaps);
+	_exp.lap(Exp0078Prof::GL_RECORD);
 
 	if (p_item_count <= 0) {
 		// Nothing to draw, just call canvas_begin() to clear the render target and return.
@@ -808,6 +811,7 @@ void RasterizerCanvasGLES3::_render_items(RID p_to_render_target, int p_item_cou
 	}
 
 	// Copy over all data needed for rendering.
+	_exp.lap(Exp0078Prof::GL_UPLOAD);
 	glBindBuffer(GL_ARRAY_BUFFER, state.canvas_instance_data_buffers[state.current_data_buffer_index].instance_buffers[state.current_instance_buffer_index]);
 #ifdef WEB_ENABLED
 	glBufferSubData(GL_ARRAY_BUFFER, state.last_item_index * sizeof(InstanceData), sizeof(InstanceData) * index, state.instance_data_array);
@@ -820,6 +824,7 @@ void RasterizerCanvasGLES3::_render_items(RID p_to_render_target, int p_item_cou
 
 	glDisable(GL_SCISSOR_TEST);
 	current_clip = nullptr;
+	_exp.lap(Exp0078Prof::GL_SUBMIT);
 
 	GLES3::CanvasShaderData::BlendMode last_blend_mode = GLES3::CanvasShaderData::BLEND_MODE_MIX;
 	Color last_blend_color;

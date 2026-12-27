@@ -32,6 +32,8 @@
 
 STATIC_ASSERT_INCOMPLETE_TYPE(class, RenderingServer);
 
+#include "core/object/script_language.h"
+#include "core/os/exp0078_prof.h"
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/input/input.h"
@@ -200,6 +202,7 @@ void SceneTree::remove_from_group(const StringName &p_group, Node *p_node) {
 
 void SceneTree::flush_transform_notifications() {
 	_THREAD_SAFE_METHOD_
+	Exp0078Prof::Scope _exp(Exp0078Prof::XFORM);
 
 	SelfList<Node> *n = xform_change_list.first();
 	while (n) {
@@ -653,13 +656,16 @@ bool SceneTree::physics_process(double p_time) {
 	call_group(SNAME("_picking_viewports"), SNAME("_process_picking"));
 #endif // !defined(PHYSICS_2D_DISABLED) || !defined(PHYSICS_3D_DISABLED)
 
+	Exp0078Prof::Scope _exp(Exp0078Prof::PHYS_NODES);
 	_process(true);
+	_exp.lap(Exp0078Prof::PHYS_TT);
 
 	_flush_ugc();
 	MessageQueue::get_singleton()->flush(); //small little hack
 
 	process_timers(p_time, true); //go through timers
 	process_tweens(p_time, true);
+	_exp.end();
 
 	flush_transform_notifications();
 
@@ -711,13 +717,16 @@ bool SceneTree::process(double p_time) {
 		}
 	}
 
+	Exp0078Prof::Scope _exp(Exp0078Prof::PROC_SIG);
 	emit_signal(SNAME("process_frame"));
 
 	MessageQueue::get_singleton()->flush(); //small little hack
 
 	flush_transform_notifications();
 
+	_exp.lap(Exp0078Prof::PROC_NODES);
 	_process(false);
+	_exp.lap(Exp0078Prof::PROC_TT);
 
 	_flush_ugc();
 	MessageQueue::get_singleton()->flush(); //small little hack
@@ -731,6 +740,7 @@ bool SceneTree::process(double p_time) {
 	process_tweens(p_time, false);
 
 	flush_transform_notifications(); // Additional transforms after timers update.
+	_exp.lap(Exp0078Prof::PROC_DEL);
 
 	// This should happen last because any processing that deletes something beforehand might expect the object to be removed in the same frame.
 	_flush_delete_queue();
@@ -738,6 +748,7 @@ bool SceneTree::process(double p_time) {
 	_flush_accessibility_changes();
 
 	_call_idle_callbacks();
+	_exp.end();
 
 #ifdef TOOLS_ENABLED
 #ifndef _3D_DISABLED
@@ -1190,6 +1201,33 @@ bool SceneTree::is_suspended() const {
 	return suspended;
 }
 
+// EXP-0078 phase profiler: same as the loop body in _process_group(), timing each
+// notification into a bucket per engine class (internal) or per script.
+static void _exp0078_process_node(Node *n, bool p_physics) {
+	const bool internal = p_physics ? n->is_physics_processing_internal() : n->is_processing_internal();
+	const bool scripted = p_physics ? n->is_physics_processing() : n->is_processing();
+	if (internal) {
+		const void *key = n->get_class_name().data_unique_pointer();
+		if (!Exp0078Prof::has_bucket(key, p_physics)) {
+			Exp0078Prof::new_bucket(key, p_physics, "[" + String(n->get_class_name()) + "]");
+		}
+		uint64_t w = Exp0078Prof::wall_ns();
+		n->notification(p_physics ? Node::NOTIFICATION_INTERNAL_PHYSICS_PROCESS : Node::NOTIFICATION_INTERNAL_PROCESS);
+		Exp0078Prof::node_add(key, p_physics, Exp0078Prof::wall_ns() - w);
+	}
+	if (scripted) {
+		ScriptInstance *si = n->get_script_instance();
+		Ref<Script> scr = si ? si->get_script() : Ref<Script>();
+		const void *key = scr.is_valid() ? (const void *)scr.ptr() : n->get_class_name().data_unique_pointer();
+		if (!Exp0078Prof::has_bucket(key, p_physics)) {
+			Exp0078Prof::new_bucket(key, p_physics, scr.is_valid() && !scr->get_path().is_empty() ? scr->get_path().get_file() : "<" + String(n->get_name()) + ">");
+		}
+		uint64_t w = Exp0078Prof::wall_ns();
+		n->notification(p_physics ? Node::NOTIFICATION_PHYSICS_PROCESS : Node::NOTIFICATION_PROCESS);
+		Exp0078Prof::node_add(key, p_physics, Exp0078Prof::wall_ns() - w);
+	}
+}
+
 void SceneTree::_process_group(ProcessGroup *p_group, bool p_physics) {
 	// When reading this function, keep in mind that this code must work in a way where
 	// if any node is removed, this needs to continue working.
@@ -1228,6 +1266,11 @@ void SceneTree::_process_group(ProcessGroup *p_group, bool p_physics) {
 		}
 
 		if (!n->can_process() || !n->is_inside_tree()) {
+			continue;
+		}
+
+		if (unlikely(Exp0078Prof::enabled)) {
+			_exp0078_process_node(n, p_physics);
 			continue;
 		}
 

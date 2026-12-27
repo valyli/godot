@@ -9,7 +9,7 @@ scons platform=android target=template_release arch=arm64 generate_apk=yes
 # 产物 bin/android_release.apk → 导出预设里 custom_template/release 指向它
 ```
 
-前五项只改 Mobile 渲染器（Vulkan），Forward+、兼容渲染器（OpenGL ES）、桌面平台行为不变。文末「2D 游戏补丁」一节另有五项，改的是 CPUParticles2D、AnimationPlayer 和兼容渲染器，是把一款 Unity 2D 跑酷游戏移植到 Godot 时加的；其中两项要在工程设置里打开才生效，另外三项对没用到的项目没有影响。
+前五项只改 Mobile 渲染器（Vulkan），Forward+、兼容渲染器（OpenGL ES）、桌面平台行为不变。文末「2D 游戏补丁」一节另有六项，改的是 CPUParticles2D、AnimationPlayer、兼容渲染器，外加一个动画器模块和一个分段计时器，是把一款 Unity 2D 跑酷游戏移植到 Godot 时加的；其中三项要在工程设置里打开才生效，另外三项对没用到的项目没有影响。
 
 ## 一个开关退回原版
 
@@ -130,6 +130,7 @@ scons platform=android target=template_release arch=arm64 generate_apk=yes
 - **改了什么**：原版每个 CanvasLayer 渲染完都插一个 GPU 同步点（fence），并换一块新的实例数据缓冲（每块约 2 MB）。层多的 2D 游戏（RedRunner 有 16 层）每帧就是 16 个同步点、十几块缓冲轮着用。打开后一帧内所有层接着往同一块缓冲里写、整帧只插一个同步点，同步点按 4 帧轮换；中途关掉时先 `glFinish` 再退回原版做法，等待同步点时带 `GL_SYNC_FLUSH_COMMANDS_BIT`。
 - **默认**：关（`false`）。每帧读取，运行中切换下一帧生效。
 - **对哪类 GPU**：所有 GPU；Mali 驱动后台线程受益最明显。
+- **和"直接画到屏幕"一起用**：原版做法下，在 Mali-G57 上打开视口的"直接画到屏幕"（不画到中间缓冲再拷贝）帧率反而掉 9%～21%，原因就是每层一个同步点，每个都要等屏幕缓冲。打开这一项后，同一局里轮换开关只差 0.4 帧（59.6 对 60.0），关掉这一项再开直接画屏就是 54.5 对 59.6。两项一起打开，整局省 33～57 MiB 内存（图形内存少 24～47 MiB），渲染主线程少 1.2～1.7 个点（Mali-G57、Mali-G68、Snapdragon 8 Elite 各一局）。
 
 ### 9. 粒子 / MultiMesh 数据轮换上传（`rendering/gl_compatibility/exp0078_multimesh_upload_ring`）
 - **改了什么**：原版每帧用 `glBufferData` 重新分配 MultiMesh 的实例缓冲（CPUParticles2D 每帧都会更新）。打开后每个 MultiMesh 多备 3 块缓冲，每帧写进 GPU 已经用完的那块再换上，不再每帧重新分配。
@@ -199,3 +200,9 @@ gl_compatibility/exp0078_multimesh_upload_ring=true
 
 - Mali-G57（入门机）上主线程少 3.2 个点，整个进程第一次比 Unity 少；Snapdragon 8 Elite 上差别在两次之间的波动以内。
 - **为什么不是放到工作线程**：试过把物理放单独线程（`physics/2d/run_on_separate_thread`），迁移来的代码照 Unity 规则在物理步以外查射线，Godot 会报"Space state is inaccessible"并崩溃；把动画放进子线程组，被 Godot 的线程检查挡住（动画改的节点不在组里）。Godot 节点树只能在主线程上改，所以改成把热点写成 C++。
+
+### 11. 主循环分段计时（诊断用，新文件 `core/os/exp0078_prof.{h,cpp}`，工程设置 `debug/exp0078/phase_profile_secs`）
+- **是什么**：把 `Main::iteration()` 一帧拆成 28 段（物理同步 / 场景树物理帧 / 物理步、场景树逻辑帧、变换通知、`RenderingServer::sync`、画布遍历、`canvas_render_items` 里的录制 / 上传 / 提交、帧与帧之间等），每段同时累计线程 CPU 时间和墙钟时间；逻辑帧和物理帧里再按"脚本文件 / 节点类"分桶计墙钟时间。每隔设定的秒数往日志写两行：`EXP0078_PHASE`（各段每帧微秒）和 `EXP0078_NODES`（最重的 24 个桶，带每帧调用次数）。
+- **默认**：关（设置不存在或为 0）。关着时每帧只多一次布尔判断；每 60 帧读一次设置，运行中设成大于 0 就开始计时。打开后渲染主线程多约 0.8 个点。
+- **改了哪里**：`main/main.cpp`、`scene/main/scene_tree.cpp`、`servers/rendering/rendering_server_default.cpp`、`servers/rendering/renderer_canvas_cull.cpp`、`drivers/gles3/rasterizer_canvas_gles3.cpp` 里加计时范围，不改任何行为。
+- **用它看到的**（Snapdragon 8 Elite，每帧 CPU 微秒）：主循环 3578 + 帧间 334，合计约 3.9 ms，和系统逐线程统计的主线程占用（23.5%）对得上。其中逻辑 1333（动画器 454、物理回调 214、粒子碰撞模拟 138）、画面 1290（画布遍历约 414、整理批次并提交 495、其中提交 288）、物理 889。Mali-G57 上主循环 8044、帧间 884，逻辑 3143、画面 3441、物理 1390。下一步值得写成 C++ 的是动画推进、画布遍历、粒子碰撞模拟、物理回调，合计约占主线程三分之一。

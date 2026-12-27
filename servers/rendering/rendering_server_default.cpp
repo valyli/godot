@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "rendering_server_default.h"
+#include "core/os/exp0078_prof.h"
 
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
@@ -93,6 +94,7 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
 #endif // XR_DISABLED
 
 	GodotProfileZoneGrouped(_profile_zone, "scene->update");
+	Exp0078Prof::Scope _exp(Exp0078Prof::DRAW_UPD);
 	RSG::scene->update(); //update scenes stuff before updating instances
 	GodotProfileZoneGrouped(_profile_zone, "canvas->update");
 	RSG::canvas->update();
@@ -106,7 +108,9 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
 	RSG::scene->render_probes();
 
 	GodotProfileZoneGrouped(_profile_zone, "viewport->draw_viewports");
+	_exp.lap(Exp0078Prof::DRAW_VP);
 	RSG::viewport->draw_viewports(p_swap_buffers);
+	_exp.lap(Exp0078Prof::DRAW_END);
 
 	GodotProfileZoneGrouped(_profile_zone, "canvas_render->update");
 	RSG::canvas_render->update();
@@ -132,6 +136,7 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
 	} else {
 		_run_post_draw_steps();
 	}
+	_exp.end();
 
 	if (RSG::utilities->get_captured_timestamps_count()) {
 		GodotProfileZoneGrouped(_profile_zone, "frame_profile");

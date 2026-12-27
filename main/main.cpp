@@ -53,6 +53,7 @@
 #include "core/object/script_language.h"
 #include "core/os/os.h"
 #include "core/os/process_id.h"
+#include "core/os/exp0078_prof.h"
 #include "core/os/time.h"
 #include "core/profiling/profiling.h"
 #include "core/register_core_types.h"
@@ -4968,6 +4969,8 @@ bool Main::iteration() {
 	GodotProfileZone("Main::iteration");
 	GodotProfileZoneGroupedFirst(_profile_zone, "prepare");
 	iterating++;
+	Exp0078Prof::frame_begin();
+	Exp0078Prof::Scope _exp_iter(Exp0078Prof::ITER);
 
 	const uint64_t ticks = OS::get_singleton()->get_ticks_usec();
 	Engine::get_singleton()->_frame_ticks = ticks;
@@ -5013,6 +5016,7 @@ bool Main::iteration() {
 #endif // XR_DISABLED
 
 	GodotProfileZoneGrouped(_profile_zone, "physics");
+	Exp0078Prof::Scope _exp_phys(Exp0078Prof::PHYS);
 	for (int iters = 0; iters < advance.physics_steps; ++iters) {
 		GodotProfileZone("Physics Step");
 		GodotProfileZoneGroupedFirst(_physics_zone, "setup");
@@ -5029,6 +5033,7 @@ bool Main::iteration() {
 		// by the physics server, otherwise the current and previous transforms
 		// may be the same, and no interpolation takes place.
 		GodotProfileZoneGrouped(_physics_zone, "main loop iteration prepare");
+		Exp0078Prof::Scope _exp_ps(Exp0078Prof::PHYS_SYNC);
 		OS::get_singleton()->get_main_loop()->iteration_prepare();
 
 #ifndef PHYSICS_3D_DISABLED
@@ -5044,7 +5049,10 @@ bool Main::iteration() {
 #endif // PHYSICS_2D_DISABLED
 
 		GodotProfileZoneGrouped(_physics_zone, "physics_process");
-		if (OS::get_singleton()->get_main_loop()->physics_process(physics_step * time_scale)) {
+		_exp_ps.lap(Exp0078Prof::PHYS_MAIN);
+		const bool _exp_quit = OS::get_singleton()->get_main_loop()->physics_process(physics_step * time_scale);
+		_exp_ps.lap(Exp0078Prof::PHYS_STEP);
+		if (_exp_quit) {
 #ifndef PHYSICS_3D_DISABLED
 			PhysicsServer3D::get_singleton()->end_sync();
 #endif // PHYSICS_3D_DISABLED
@@ -5087,6 +5095,7 @@ bool Main::iteration() {
 		PhysicsServer2D::get_singleton()->step(physics_step * time_scale);
 #endif // PHYSICS_2D_DISABLED
 
+		_exp_ps.lap(Exp0078Prof::PHYS_END);
 		message_queue->flush();
 
 		GodotProfileZoneGrouped(_profile_zone, "main loop iteration end");
@@ -5098,6 +5107,7 @@ bool Main::iteration() {
 		Engine::get_singleton()->_in_physics = false;
 	}
 
+	_exp_phys.lap(Exp0078Prof::PROC);
 	if (Input::get_singleton()->is_agile_input_event_flushing()) {
 		Input::get_singleton()->flush_buffered_events();
 	}
@@ -5108,6 +5118,7 @@ bool Main::iteration() {
 	if (OS::get_singleton()->get_main_loop()->process(process_step * time_scale)) {
 		exit = true;
 	}
+	_exp_phys.lap(Exp0078Prof::MQ);
 	message_queue->flush();
 
 #ifndef NAVIGATION_2D_DISABLED
@@ -5120,7 +5131,9 @@ bool Main::iteration() {
 #endif // NAVIGATION_3D_DISABLED
 
 	GodotProfileZoneGrouped(_profile_zone, "RenderingServer::sync");
+	_exp_phys.lap(Exp0078Prof::RS_SYNC);
 	RenderingServer::get_singleton()->sync(); //sync if still drawing from previous frames.
+	_exp_phys.lap(Exp0078Prof::DRAW);
 
 	GodotProfileZoneGrouped(_profile_zone, "RenderingServer::draw");
 #ifdef RD_ENABLED
@@ -5146,6 +5159,7 @@ bool Main::iteration() {
 		}
 	}
 
+	_exp_phys.lap(Exp0078Prof::TAIL);
 	process_ticks = OS::get_singleton()->get_ticks_usec() - process_begin;
 	process_max = MAX(process_ticks, process_max);
 	uint64_t frame_time = OS::get_singleton()->get_ticks_usec() - ticks;
@@ -5195,6 +5209,9 @@ bool Main::iteration() {
 	}
 
 	iterating--;
+	_exp_phys.end();
+	_exp_iter.end();
+	Exp0078Prof::frame_end();
 
 	if (movie_writer) {
 		GodotProfileZoneGrouped(_profile_zone, "movie_writer->add_frame");
