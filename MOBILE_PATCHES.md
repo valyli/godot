@@ -9,7 +9,7 @@ scons platform=android target=template_release arch=arm64 generate_apk=yes
 # 产物 bin/android_release.apk → 导出预设里 custom_template/release 指向它
 ```
 
-前五项只改 Mobile 渲染器（Vulkan），Forward+、兼容渲染器（OpenGL ES）、桌面平台行为不变。文末「2D 游戏补丁」一节另有四项，改的是 CPUParticles2D、AnimationPlayer 和兼容渲染器，是把一款 Unity 2D 跑酷游戏移植到 Godot 时加的；其中两项要在工程设置里打开才生效，另外两项对没用到的项目没有影响。
+前五项只改 Mobile 渲染器（Vulkan），Forward+、兼容渲染器（OpenGL ES）、桌面平台行为不变。文末「2D 游戏补丁」一节另有五项，改的是 CPUParticles2D、AnimationPlayer 和兼容渲染器，是把一款 Unity 2D 跑酷游戏移植到 Godot 时加的；其中两项要在工程设置里打开才生效，另外三项对没用到的项目没有影响。
 
 ## 一个开关退回原版
 
@@ -153,6 +153,21 @@ scons platform=android target=template_release arch=arm64 generate_apk=yes
 - 帧率本来就满 60，这两项省的是 CPU 和内存（手机发热、耗电、后台被杀的概率）。
 - 打开后 Mali-G57 上整个进程的 CPU 和 Unity 基本持平，图形内存比 Unity 少约 84 MiB。
 
+又在 Mali-G68（A54 档）和 Adreno 710（A36 档）上用同样的做法跑了一次（开、关各 2 次，Unity 1 次）：
+
+| 手机 | 指标 | 关（原版） | 开 | Unity 原版 |
+|---|---|---|---|---|
+| Mali-G68 | Mali 驱动后台线程 CPU | 18.4% | **13.7%** | 8.6% |
+| Mali-G68 | 渲染主线程 CPU | 56.9% | 53.2% | 54.1% |
+| Mali-G68 | 整个进程 CPU | 94.3% | **86.7%** | 96.6% |
+| Mali-G68 | 图形内存 | 227.0 MiB | **143.0 MiB** | 219.6 MiB |
+| Adreno 710 | 渲染主线程 CPU | 51.0% | **46.0%** | 48.3% |
+| Adreno 710 | 整个进程 CPU | 57.9% | **53.3%** | 80.0% |
+| Adreno 710 | 图形内存 | 79.8 MiB | 78.9 MiB | 58.5 MiB |
+| 两台 | 帧率 | 59.4～59.9 | 59.8～59.9 | 58.1～59.9 |
+
+- 四款 GPU 上整个进程的 CPU 都少了 8%～24%；图形内存在 Mali 上少约 80 MiB，Adreno 710 上不变。
+
 **怎么打开**：用本分支编的导出模板，在 `project.godot` 的 `[rendering]` 里加：
 
 ```ini
@@ -167,3 +182,20 @@ gl_compatibility/exp0078_multimesh_upload_ring=true
 - [ ] 打开后在同一次启动里用 `ProjectSettings.set_setting(...)` 开、关交替几轮，看 `/proc/<pid>/task/*/stat` 里渲染线程和驱动线程（Mali 上叫 `mali-cmar-backe`）的 CPU。
 - [ ] 同机位开、关各截一张图，画面应该一致。
 - [ ] 有自己写的 GL 扩展、在画布层之间读回 GPU 结果的，先保持关闭测一遍。
+
+### 10. 迁移游戏用的 Unity 动画器核心（新模块 `modules/u_animator_core`，类 `UAnimatorCore`）
+- **是什么**：RedRunner 的 Godot 版用一个 GDScript 脚本模拟 Unity 的 Animator（Mecanim 状态机：参数、状态切换条件、退出时间、1D 混合树、动画事件）。这个脚本每帧给每个角色 / 道具跑一遍，是主线程上最重的一块游戏脚本。这个模块把每帧的那部分逐行移植成 C++：读同一份控制器 JSON，和脚本共用同一个参数 `Dictionary`，过渡、混合、事件的规则不变；脚本只负责创建和转发。
+- **不是通用功能**：接口按这个迁移项目的动画器脚本设计（`setup()` / `process()` / `physics()` / `tick()` / `rebind()`），别的项目要配同样的脚本才用得上。放在这里是作为"把热点脚本写成引擎模块"的例子。
+- **回退**：脚本先查 `ClassDB.class_exists("UAnimatorCore")`，原版引擎上没有这个类就走原来的 GDScript；项目设置 `u/anim_native=false` 也可以关。
+- **验证**：游戏的 20 个场景测试（翻滚冷却、动画状态、脚步声顺序、存档等，和 Unity 原版逐项比）C++ 版、GDScript 版都是 20/20 一致。
+- **实测**（同一个包里 C++ / GDScript 交替各 2 次，每次约 3 分钟，取 60～180 秒的线程 CPU；第 8、9 项都开）：
+
+| 手机 | 指标 | GDScript | C++ | Unity 原版 |
+|---|---|---|---|---|
+| Mali-G57 | 渲染主线程 CPU | 55.8% | **52.6%** | 47.5% |
+| Mali-G57 | 整个进程 CPU | 84.6% | **80.6%** | 81.9% |
+| Snapdragon 8 Elite | 渲染主线程 CPU | 24.7% | 24.4% | 20.6% |
+| Snapdragon 8 Elite | 整个进程 CPU | 28.4% | 28.4% | 39.8% |
+
+- Mali-G57（入门机）上主线程少 3.2 个点，整个进程第一次比 Unity 少；Snapdragon 8 Elite 上差别在两次之间的波动以内。
+- **为什么不是放到工作线程**：试过把物理放单独线程（`physics/2d/run_on_separate_thread`），迁移来的代码照 Unity 规则在物理步以外查射线，Godot 会报"Space state is inaccessible"并崩溃；把动画放进子线程组，被 Godot 的线程检查挡住（动画改的节点不在组里）。Godot 节点树只能在主线程上改，所以改成把热点写成 C++。
